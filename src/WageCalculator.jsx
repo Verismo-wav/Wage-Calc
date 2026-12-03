@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Calculator, Clock, DollarSign, TrendingUp, PieChart, AlertTriangle, Sun, Moon } from 'lucide-react';
+import { Calculator, Clock, DollarSign, TrendingUp, PieChart, AlertTriangle, Sun, Moon, CreditCard } from 'lucide-react';
 import { PieChart as RechartsPieChart, Pie, Cell, ResponsiveContainer, Tooltip, BarChart, Bar, XAxis, YAxis, CartesianGrid } from 'recharts';
 
 const THEME_KEY = 'wageCalc:theme';
@@ -54,6 +54,103 @@ const DARK_CSS = String.raw`
 .wc-dark .text-purple-700 { color: #c4b5fd; }
 .wc-dark .shadow-sm, .wc-dark .shadow-lg { --tw-shadow-color: rgba(0, 0, 0, 0.4); }
 `;
+// ===== CREDIT CARD + RETIREMENT MATH (pure functions) START =====
+const CARD_COLOR = '#D946EF';
+const CARD_MAX_MONTHS = 1200; // stop simulating after 100 years
+
+// Months to pay off, interest and total paid for a fixed monthly payment (interest = APR / 12 each month)
+const cardPayoffByPayment = (balance, apr, payment) => {
+  const r = apr / 100 / 12;
+  const monthlyInterest = balance * r;
+  if (r > 0 && payment <= monthlyInterest) {
+    return { feasible: false, reason: 'interest', monthlyInterest };
+  }
+  let bal = balance;
+  let paid = 0;
+  let months = 0;
+  while (bal > 0.005 && months < CARD_MAX_MONTHS) {
+    bal += bal * r;
+    const pay = Math.min(payment, bal);
+    bal -= pay;
+    paid += pay;
+    months++;
+  }
+  if (bal > 0.005) {
+    return { feasible: false, reason: 'tooLong', monthlyInterest };
+  }
+  return { feasible: true, months, totalPaid: paid, interest: paid - balance, monthlyInterest };
+};
+
+// Monthly payment needed to pay the balance off in a given number of months
+const cardPaymentByTerm = (balance, apr, months) => {
+  const r = apr / 100 / 12;
+  const payment = r === 0 ? balance / months : (balance * r) / (1 - Math.pow(1 + r, -months));
+  return { feasible: true, months, totalPaid: payment * months, interest: payment * months - balance, monthlyInterest: balance * r, payment };
+};
+
+// Reads the card inputs and returns null until they are complete enough to calculate
+const computeCard = ({ balance, rate, method, payment, years, months }) => {
+  const B = parseFloat(balance) || 0;
+  const apr = parseFloat(rate) || 0;
+  if (B <= 0 || !method || apr < 0) return null;
+  if (method === 'payment') {
+    const P = parseFloat(payment) || 0;
+    if (P <= 0) return null;
+    const res = cardPayoffByPayment(B, apr, P);
+    const out = { method, balance: B, apr, monthlyPayment: P, ...res };
+    if (!res.feasible) out.fiveYearPayment = cardPaymentByTerm(B, apr, 60).payment;
+    return out;
+  }
+  const n = Math.round((parseFloat(years) || 0) * 12 + (parseFloat(months) || 0));
+  if (n <= 0) return null;
+  const res = cardPaymentByTerm(B, apr, n);
+  return { method, balance: B, apr, monthlyPayment: res.payment, ...res };
+};
+
+const formatDuration = (totalMonths) => {
+  const m = Math.max(0, Math.round(totalMonths));
+  const y = Math.floor(m / 12);
+  const r = m % 12;
+  const parts = [];
+  if (y > 0) parts.push(`${y} ${y === 1 ? 'year' : 'years'}`);
+  if (r > 0 || y === 0) parts.push(`${r} ${r === 1 ? 'month' : 'months'}`);
+  return parts.join(', ');
+};
+
+// Retirement projection where the monthly surplus rises when the credit card and/or purchase are paid off
+const projectRetirement = ({ currentBalance, netMonthlyIncome, baseExpenses, cardPayment, cardPayoffMonth, purchasePayment, purchaseMonths, annualReturn = 0.07, years = [5, 10, 15, 20] }) => {
+  const surplusAt = (m) =>
+    Math.max(0, netMonthlyIncome - baseExpenses - (m <= cardPayoffMonth ? cardPayment : 0) - (m <= purchaseMonths ? purchasePayment : 0));
+  const maxYears = Math.max(...years);
+  const yearlySavings = [];
+  for (let k = 1; k <= maxYears; k++) {
+    let sum = 0;
+    for (let m = (k - 1) * 12 + 1; m <= k * 12; m++) sum += surplusAt(m);
+    yearlySavings.push(sum);
+  }
+  const projections = years.map((year) => {
+    const currentGrowth = currentBalance * Math.pow(1 + annualReturn, year);
+    let contributions = 0;
+    for (let k = 1; k <= year; k++) contributions += yearlySavings[k - 1] * Math.pow(1 + annualReturn, year - k);
+    return {
+      year: `${year} Years`,
+      amount: currentGrowth + contributions,
+      currentBalance: currentGrowth,
+      contributions,
+      monthlySurplus: surplusAt(1)
+    };
+  });
+  const events = [];
+  if (cardPayment > 0 && isFinite(cardPayoffMonth) && cardPayoffMonth > 0 && cardPayoffMonth < maxYears * 12) {
+    events.push({ key: 'card', label: 'Credit Card', month: cardPayoffMonth, surplusAfter: surplusAt(cardPayoffMonth + 1) });
+  }
+  if (purchasePayment > 0 && purchaseMonths > 0 && purchaseMonths < maxYears * 12) {
+    events.push({ key: 'purchase', label: 'New Purchase', month: purchaseMonths, surplusAfter: surplusAt(purchaseMonths + 1) });
+  }
+  events.sort((a, b) => a.month - b.month);
+  return { projections, events };
+};
+// ===== CREDIT CARD + RETIREMENT MATH (pure functions) END =====
 const STORAGE_KEY = 'wageCalc:v1';
 const PROFILES_KEY = 'wageCalc:profiles';
 const EMPTY_EXPENSES = {
@@ -75,7 +172,7 @@ export default function WageCalculator() {
   const [wagePeriod, setWagePeriod] = useState(saved.wagePeriod ?? 'hourly');
   const [hoursPerDay, setHoursPerDay] = useState(saved.hoursPerDay ?? '8');
   const [daysPerWeek, setDaysPerWeek] = useState(saved.daysPerWeek ?? '5');
-  const [taxRate, setTaxRate] = useState(saved.taxRate ?? '26');
+  const [taxRate, setTaxRate] = useState(saved.taxRate ?? '15');
   const [itemCost, setItemCost] = useState('');
   const [hasLoan, setHasLoan] = useState(false);
   const [interestRate, setInterestRate] = useState('');
@@ -84,6 +181,14 @@ export default function WageCalculator() {
   const [additionalPrincipal, setAdditionalPrincipal] = useState('');
   const [additionalPrincipalFreq, setAdditionalPrincipalFreq] = useState('monthly');
   const [currentRetirementSavings, setCurrentRetirementSavings] = useState(saved.currentRetirementSavings ?? '');
+
+  // Credit card calculator inputs (cardMethod is 'payment', 'timeframe' or null)
+  const [cardBalance, setCardBalance] = useState(saved.cardBalance ?? '');
+  const [cardRate, setCardRate] = useState(saved.cardRate ?? '');
+  const [cardMethod, setCardMethod] = useState(saved.cardMethod ?? null);
+  const [cardPayment, setCardPayment] = useState(saved.cardPayment ?? '');
+  const [cardYears, setCardYears] = useState(saved.cardYears ?? '');
+  const [cardMonths, setCardMonths] = useState(saved.cardMonths ?? '');
   
   // Monthly expenses
   const [monthlyExpenses, setMonthlyExpenses] = useState({ ...EMPTY_EXPENSES, ...(saved.monthlyExpenses || {}) });
@@ -101,25 +206,9 @@ export default function WageCalculator() {
     toastTimer.current = setTimeout(() => setToast(''), 2500);
   };
 
-  // Theme: an explicit choice wins; otherwise follow the device setting
+  // Theme: dark by default; the toggle saves the user's choice on this device
   const [theme, setTheme] = useState(() => loadStored(THEME_KEY, null));
-  const [systemDark, setSystemDark] = useState(() =>
-    typeof window !== 'undefined' && window.matchMedia
-      ? window.matchMedia('(prefers-color-scheme: dark)').matches
-      : false
-  );
-  useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return undefined;
-    const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const onChange = (e) => setSystemDark(e.matches);
-    if (mq.addEventListener) mq.addEventListener('change', onChange);
-    else mq.addListener(onChange);
-    return () => {
-      if (mq.removeEventListener) mq.removeEventListener('change', onChange);
-      else mq.removeListener(onChange);
-    };
-  }, []);
-  const isDark = theme ? theme === 'dark' : systemDark;
+  const isDark = theme ? theme === 'dark' : true;
   useEffect(() => {
     if (theme) {
       try { localStorage.setItem(THEME_KEY, JSON.stringify(theme)); } catch (e) { /* storage unavailable */ }
@@ -377,8 +466,13 @@ export default function WageCalculator() {
     const interestPaid = totalCost - costValue;
     
     // Calculate monthly expenses total
-    const totalMonthlyExpenses = Object.values(monthlyExpenses)
+    const listedExpensesTotal = Object.values(monthlyExpenses)
       .reduce((sum, expense) => sum + (parseFloat(expense) || 0), 0);
+
+    // Credit card: payment (entered, or worked out from the timeframe) counts as a monthly expense
+    const card = computeCard({ balance: cardBalance, rate: cardRate, method: cardMethod, payment: cardPayment, years: cardYears, months: cardMonths });
+    const monthlyCardPayment = card ? card.monthlyPayment : 0;
+    const totalMonthlyExpenses = listedExpensesTotal + monthlyCardPayment;
 
     // Calculate work days per month based on user's schedule
     const workDaysPerMonth = (weeklyDaysWorked / 7) * 30; // Work days in a 30-day month
@@ -412,6 +506,7 @@ export default function WageCalculator() {
     });
 
     const dailyPurchaseCost = monthlyPurchasePayment / workDaysPerMonth; // Use work days per month
+    const dailyCardCost = monthlyCardPayment / workDaysPerMonth;
 
     // Create pie chart data
     const pieData = [];
@@ -447,6 +542,16 @@ export default function WageCalculator() {
       }
     });
 
+    // Add credit card debt - only if a payoff plan has been entered
+    if (dailyCardCost > 0) {
+      pieData.push({
+        name: 'Credit Card Debt',
+        value: dailyCardCost,
+        percentage: parseFloat(((dailyCardCost / grossDailyWage) * 100).toFixed(1)),
+        color: CARD_COLOR
+      });
+    }
+
     // Add new purchase (including interest as total cost) - only if there's a purchase
     if (dailyPurchaseCost > 0) {
       pieData.push({
@@ -458,7 +563,7 @@ export default function WageCalculator() {
     }
 
     // Add remaining income or show shortfall
-    const totalDailyExpenses = dailyExpensesTotal + dailyPurchaseCost;
+    const totalDailyExpenses = dailyExpensesTotal + dailyPurchaseCost + dailyCardCost;
     const remainingDaily = dailyWage - totalDailyExpenses;
     
     if (remainingDaily > 0) {
@@ -544,6 +649,17 @@ export default function WageCalculator() {
       }
     });
     
+    // Add work time for credit card debt (if any)
+    if (monthlyCardPayment > 0) {
+      const hoursWorkedForCard = (monthlyCardPayment * 12) / netHourlyWage;
+      timeData.push({
+        name: 'Credit Card Debt',
+        value: hoursWorkedForCard,
+        percentage: parseFloat(((hoursWorkedForCard / hoursPerYear) * 100).toFixed(1)),
+        color: CARD_COLOR
+      });
+    }
+
     // Add work time for new purchase (if any)
     if (costValue > 0) {
       const annualPurchasePayment = monthlyPurchasePayment * 12; // Convert monthly payment to annual
@@ -634,6 +750,17 @@ export default function WageCalculator() {
       }
     });
     
+    // Add work time for credit card debt (if any)
+    if (monthlyCardPayment > 0) {
+      const hoursWorkedForCard = (monthlyCardPayment * 12) / netHourlyWage;
+      workTimeData.push({
+        name: 'Credit Card Debt',
+        value: hoursWorkedForCard,
+        percentage: parseFloat(((hoursWorkedForCard / workHoursPerYear) * 100).toFixed(1)),
+        color: CARD_COLOR
+      });
+    }
+
     // Add work time for new purchase (if any)
     if (costValue > 0) {
       const annualPurchasePayment = monthlyPurchasePayment * 12;
@@ -675,47 +802,39 @@ export default function WageCalculator() {
     
     annualWorkTimeData = workTimeData;
 
-    // Calculate retirement savings projections
-    const calculateRetirementProjections = () => {
-      const currentBalance = parseFloat(currentRetirementSavings) || 0;
-      
-      if (!wageValue) return null;
-      
-      // Calculate surplus available for retirement savings (only if positive)
-      const monthlySurplus = Math.max(0, netMonthlyIncome - totalMonthlyExpenditure);
-      
-      // Assume 7% annual return for retirement savings
-      const annualReturnRate = 0.07;
-      const annualSavings = monthlySurplus * 12;
-      
-      const projections = [];
-      const years = [5, 10, 15, 20];
-      
-      years.forEach(year => {
-        // Future value of current balance
-        const futureCurrentBalance = currentBalance * Math.pow(1 + annualReturnRate, year);
-        
-        // Future value of annual contributions
-        let futureContributions = 0;
-        if (annualSavings > 0) {
-          futureContributions = annualSavings * ((Math.pow(1 + annualReturnRate, year) - 1) / annualReturnRate);
-        }
-        
-        const totalProjectedSavings = futureCurrentBalance + futureContributions;
-        
-        projections.push({
-          year: `${year} Years`,
-          amount: totalProjectedSavings,
-          currentBalance: futureCurrentBalance,
-          contributions: futureContributions,
-          monthlySurplus: monthlySurplus
-        });
-      });
-      
-      return projections;
-    };
+    // Retirement projections: the monthly surplus rises when the credit card and/or purchase are paid off
+    let purchaseMonths = 0;
+    if (costValue > 0) {
+      if (hasLoan && interestRate && loanDuration) {
+        const termMonths = durationUnit === 'years' ? parseFloat(loanDuration) * 12 : parseFloat(loanDuration);
+        purchaseMonths = Math.max(0, Math.round(termMonths - loanDetails.timeSaved));
+      } else {
+        purchaseMonths = 12; // cash purchase is spread over 12 months
+      }
+    }
+    const cardPayoffMonth = card ? (card.feasible ? card.months : Infinity) : 0;
+    const retirement = projectRetirement({
+      currentBalance: parseFloat(currentRetirementSavings) || 0,
+      netMonthlyIncome,
+      baseExpenses: listedExpensesTotal,
+      cardPayment: monthlyCardPayment,
+      cardPayoffMonth,
+      purchasePayment: monthlyPurchasePayment,
+      purchaseMonths
+    });
+    const retirementProjections = retirement.projections;
 
-    const retirementProjections = calculateRetirementProjections();
+    // Credit card breakdown (principal vs interest) - only when the card can actually be paid off
+    let cardBreakdownData = null;
+    if (card && card.feasible) {
+      const principalShare = card.balance / card.totalPaid;
+      cardBreakdownData = [
+        { name: 'Principal', value: card.balance, percentage: parseFloat((principalShare * 100).toFixed(1)), color: '#10B981' }
+      ];
+      if (card.interest > 0.005) {
+        cardBreakdownData.push({ name: 'Interest', value: card.interest, percentage: parseFloat(((1 - principalShare) * 100).toFixed(1)), color: '#EF4444' });
+      }
+    }
 
     setResults({
       hourlyWage: hourlyWage.toFixed(2),
@@ -751,7 +870,12 @@ export default function WageCalculator() {
         additionalPrincipalFreq: additionalPrincipalFreq
       },
       // Add retirement projections
-      retirementProjections: retirementProjections
+      retirementProjections: retirementProjections,
+      retirementEvents: retirement.events,
+      // Credit card results
+      creditCard: card,
+      cardBreakdownData: cardBreakdownData,
+      monthlyCardPayment: monthlyCardPayment.toFixed(2)
     });
   };
 
@@ -759,10 +883,11 @@ export default function WageCalculator() {
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
-        wage, wagePeriod, hoursPerDay, daysPerWeek, taxRate, currentRetirementSavings, monthlyExpenses
+        wage, wagePeriod, hoursPerDay, daysPerWeek, taxRate, currentRetirementSavings, monthlyExpenses,
+        cardBalance, cardRate, cardMethod, cardPayment, cardYears, cardMonths
       }));
     } catch (e) { /* storage unavailable */ }
-  }, [wage, wagePeriod, hoursPerDay, daysPerWeek, taxRate, currentRetirementSavings, monthlyExpenses]);
+  }, [wage, wagePeriod, hoursPerDay, daysPerWeek, taxRate, currentRetirementSavings, monthlyExpenses, cardBalance, cardRate, cardMethod, cardPayment, cardYears, cardMonths]);
 
   useEffect(() => {
     try { localStorage.setItem(PROFILES_KEY, JSON.stringify(savedExpenses)); } catch (e) { /* storage unavailable */ }
@@ -770,7 +895,10 @@ export default function WageCalculator() {
 
   useEffect(() => {
     calculate(); // Always calculate, regardless of wage value
-  }, [wage, wagePeriod, hoursPerDay, daysPerWeek, taxRate, itemCost, hasLoan, interestRate, loanDuration, durationUnit, additionalPrincipal, additionalPrincipalFreq, monthlyExpenses, currentRetirementSavings]);
+  }, [wage, wagePeriod, hoursPerDay, daysPerWeek, taxRate, itemCost, hasLoan, interestRate, loanDuration, durationUnit, additionalPrincipal, additionalPrincipalFreq, monthlyExpenses, currentRetirementSavings, cardBalance, cardRate, cardMethod, cardPayment, cardYears, cardMonths]);
+
+  // Credit card figures for the input card and the payoff alert (independent of the wage fields)
+  const cardPreview = computeCard({ balance: cardBalance, rate: cardRate, method: cardMethod, payment: cardPayment, years: cardYears, months: cardMonths });
 
   return (
     <div className={`wc-root ${isDark ? 'wc-dark' : ''} min-h-screen w-full overflow-x-hidden bg-slate-50 text-slate-900 antialiased tabular-nums px-4 pb-10 sm:px-6`} style={{ paddingTop: 'max(1.5rem, env(safe-area-inset-top))' }}>
@@ -784,7 +912,7 @@ export default function WageCalculator() {
         <div className="mb-6 sm:mb-8">
           <div className="flex items-center mb-2">
             <span className="mr-3 inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-teal-700 text-white shadow-sm"><Clock className="h-6 w-6" /></span>
-            <h1 className="min-w-0 flex-1 text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900">Don't Get Bamboozled Daily Wage Allocation Calculator</h1>
+            <h1 className="min-w-0 flex-1 text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900">Don't Get Bamboozled Financial Calculator</h1>
             <button
               type="button"
               onClick={toggleTheme}
@@ -794,7 +922,7 @@ export default function WageCalculator() {
               {isDark ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
             </button>
           </div>
-          <p className="text-slate-600">See how every purchase affects your daily income breakdown</p>
+          <p className="text-slate-600">Find out what your TIME is really worth!</p>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
@@ -870,9 +998,14 @@ export default function WageCalculator() {
                     <option value="0">0%</option>
                     <option value="5">5%</option>
                     <option value="10">10%</option>
-                    <option value="15">15%</option>
+                    <option value="12">12%</option>
+                    <option value="15">15% (Default)</option>
+                    <option value="18">18%</option>
                     <option value="20">20%</option>
-                    <option value="26">26% (Default)</option>
+                    <option value="22">22%</option>
+                    <option value="26">26%</option>
+                    <option value="30">30%</option>
+                    <option value="36">36%</option>
                   </select>
                 </div>
 
@@ -965,6 +1098,128 @@ export default function WageCalculator() {
                   </div>
                 )}
               </div>
+            </div>
+
+            {/* Credit Card Calculator Card */}
+            <div className="bg-white rounded-2xl ring-1 ring-slate-200/70 shadow-sm p-5 sm:p-6">
+              <h2 className="text-lg font-semibold tracking-tight text-slate-900 mb-5 flex items-center">
+                <CreditCard className="w-5 h-5 mr-2 text-purple-600" />
+                Credit Card Calculator
+              </h2>
+
+              <div className="grid grid-cols-1 gap-4">
+                <div>
+                  <label className="block text-sm font-medium text-slate-600 mb-1.5">Credit Card Balance ($)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={cardBalance}
+                    onChange={(e) => setCardBalance(e.target.value)}
+                    placeholder="e.g., 5000"
+                    className="w-full min-w-0 px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-base placeholder:text-slate-400 transition focus:outline-none focus:bg-white focus:border-teal-600 focus:ring-4 focus:ring-teal-600/15"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-600 mb-1.5">Credit Card Interest Rate (% APR)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={cardRate}
+                    onChange={(e) => setCardRate(e.target.value)}
+                    placeholder="e.g., 22.99"
+                    className="w-full min-w-0 px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-base placeholder:text-slate-400 transition focus:outline-none focus:bg-white focus:border-teal-600 focus:ring-4 focus:ring-teal-600/15"
+                  />
+                </div>
+              </div>
+
+              <div className="mt-6">
+                <p className="text-sm font-semibold text-slate-800 mb-3">How to Calculate Payoff</p>
+                <div className="space-y-4">
+                  <div>
+                    <div className="flex items-center">
+                      <input
+                        type="checkbox"
+                        id="cardByPayment"
+                        checked={cardMethod === 'payment'}
+                        onChange={(e) => setCardMethod(e.target.checked ? 'payment' : null)}
+                        className="w-4 h-4 text-teal-600 focus:ring-teal-500 border-slate-300 rounded"
+                      />
+                      <label htmlFor="cardByPayment" className="ml-2 text-sm font-medium text-slate-700">
+                        By Monthly Payment
+                      </label>
+                    </div>
+                    {cardMethod === 'payment' && (
+                      <div className="mt-3 pl-6 border-l-2 border-teal-200">
+                        <label className="block text-sm font-medium text-slate-600 mb-1.5">Monthly Payment ($)</label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={cardPayment}
+                          onChange={(e) => setCardPayment(e.target.value)}
+                          placeholder="Expected monthly payment"
+                          className="w-full min-w-0 px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-base placeholder:text-slate-400 transition focus:outline-none focus:bg-white focus:border-teal-600 focus:ring-4 focus:ring-teal-600/15"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <div className="flex items-center">
+                      <input
+                        type="checkbox"
+                        id="cardByTimeframe"
+                        checked={cardMethod === 'timeframe'}
+                        onChange={(e) => setCardMethod(e.target.checked ? 'timeframe' : null)}
+                        className="w-4 h-4 text-teal-600 focus:ring-teal-500 border-slate-300 rounded"
+                      />
+                      <label htmlFor="cardByTimeframe" className="ml-2 text-sm font-medium text-slate-700">
+                        By Timeframe
+                      </label>
+                    </div>
+                    {cardMethod === 'timeframe' && (
+                      <div className="mt-3 pl-6 border-l-2 border-teal-200">
+                        <label className="block text-sm font-medium text-slate-600 mb-1.5">Payoff Timeframe</label>
+                        <div className="flex gap-2">
+                          <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            value={cardYears}
+                            onChange={(e) => setCardYears(e.target.value)}
+                            placeholder="Years"
+                            className="flex-1 min-w-0 px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-base placeholder:text-slate-400 transition focus:outline-none focus:bg-white focus:border-teal-600 focus:ring-4 focus:ring-teal-600/15"
+                          />
+                          <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            value={cardMonths}
+                            onChange={(e) => setCardMonths(e.target.value)}
+                            placeholder="Months"
+                            className="flex-1 min-w-0 px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-base placeholder:text-slate-400 transition focus:outline-none focus:bg-white focus:border-teal-600 focus:ring-4 focus:ring-teal-600/15"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {cardPreview && cardPreview.feasible && (
+                <div className="mt-5 p-3 bg-teal-50 rounded-xl border border-teal-200 text-sm text-teal-800">
+                  {cardPreview.method === 'timeframe' ? (
+                    <>Required monthly payment: <span className="font-bold">${cardPreview.monthlyPayment.toFixed(2)}</span></>
+                  ) : (
+                    <>Estimated payoff time: <span className="font-bold">{formatDuration(cardPreview.months)}</span></>
+                  )}
+                </div>
+              )}
+              <p className="text-xs text-slate-500 mt-4">
+                Assumes a fixed APR with interest added monthly, no new charges or fees, and on-time payments.
+              </p>
             </div>
 
             {/* Current Retirement Savings Card */}
@@ -1179,6 +1434,57 @@ export default function WageCalculator() {
               </div>
             )}
 
+            {/* Credit Card Alert: payment too low to ever pay off the balance */}
+            {cardPreview && cardPreview.feasible === false && (
+              <div className="bg-red-50 border border-red-200 rounded-xl p-6">
+                <div className="flex items-center mb-4">
+                  <AlertTriangle className="w-6 h-6 text-red-600 mr-2" />
+                  <h2 className="text-lg font-bold text-red-800">Credit Card Alert: Payment Too Low</h2>
+                </div>
+
+                <div className="space-y-3 text-sm">
+                  <div className="grid grid-cols-2 gap-4">
+                    <div>
+                      <p className="text-red-700 font-medium">Your Monthly Payment:</p>
+                      <p className="text-lg font-bold text-red-800">${cardPreview.monthlyPayment.toFixed(2)}</p>
+                    </div>
+                    <div>
+                      <p className="text-red-700 font-medium">Interest Added Each Month:</p>
+                      <p className="text-lg font-bold text-red-800">${cardPreview.monthlyInterest.toFixed(2)}</p>
+                    </div>
+                  </div>
+
+                  <div className="bg-red-100 p-3 rounded-xl border border-red-300">
+                    {cardPreview.reason === 'interest' ? (
+                      <>
+                        <p className="text-red-800 font-bold text-center text-base">
+                          Payment is ${(cardPreview.monthlyInterest - cardPreview.monthlyPayment).toFixed(2)} short of the monthly interest
+                        </p>
+                        <p className="text-red-700 text-sm text-center mt-1">
+                          At this payment the balance will never be paid off. It will keep growing.
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <p className="text-red-800 font-bold text-center text-base">
+                          This payment would take more than 100 years to pay off the balance
+                        </p>
+                        <p className="text-red-700 text-sm text-center mt-1">
+                          Almost all of each payment goes to interest.
+                        </p>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="bg-yellow-50 p-3 rounded-xl border border-yellow-300">
+                    <p className="text-yellow-800 text-sm">
+                      <strong>To get out of debt:</strong> pay more than ${cardPreview.monthlyInterest.toFixed(2)} a month. For example, about <span className="font-bold">${cardPreview.fiveYearPayment.toFixed(2)}</span> a month would pay it off in 5 years. This payment is still counted in your monthly expenses.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* Summary Card */}
             <div className="bg-white rounded-2xl ring-1 ring-slate-200/70 shadow-sm p-5 sm:p-6">
               <h2 className="text-lg font-semibold tracking-tight text-slate-900 mb-5 flex items-center">
@@ -1248,6 +1554,12 @@ export default function WageCalculator() {
                       <span>Monthly Expenses:</span>
                       <span className="font-bold">${results.totalMonthlyExpenses}</span>
                     </div>
+                    {parseFloat(results.monthlyCardPayment) > 0 && (
+                      <div className="flex justify-between text-slate-500">
+                        <span>Includes Credit Card Payment:</span>
+                        <span className="font-bold">${results.monthlyCardPayment}</span>
+                      </div>
+                    )}
                     {parseFloat(results.interestPaid) > 0 && (
                       <div className="flex justify-between text-red-600">
                         <span>Interest Paid:</span>
@@ -1408,6 +1720,83 @@ export default function WageCalculator() {
                   <div className="mt-3 p-3 bg-red-50 rounded-xl border border-red-200 text-center">
                     <p className="text-sm font-medium text-red-800">
                       What could you do with an extra <span className="font-bold">${results.interestPaid}</span> if you paid cash for your purchase?
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Credit Card Breakdown */}
+            {results && results.creditCard && results.creditCard.feasible && results.cardBreakdownData && (
+              <div className="bg-white rounded-2xl ring-1 ring-slate-200/70 shadow-sm p-5 sm:p-6">
+                <h2 className="text-lg font-semibold tracking-tight text-slate-900 mb-5 flex items-center">
+                  <PieChart className="w-5 h-5 mr-2 text-purple-600" />
+                  Credit Card Breakdown
+                </h2>
+
+                <div className="grid grid-cols-2 gap-3 mb-5">
+                  <div className="bg-teal-50 p-3 rounded-xl">
+                    <p className="text-xs text-teal-600 font-medium">Time to Pay Off</p>
+                    <p className="text-lg font-bold text-teal-800">{formatDuration(results.creditCard.months)}</p>
+                  </div>
+                  <div className="bg-orange-50 p-3 rounded-xl">
+                    <p className="text-xs text-orange-600 font-medium">Monthly Payment</p>
+                    <p className="text-lg font-bold text-orange-800">${results.creditCard.monthlyPayment.toFixed(2)}</p>
+                  </div>
+                </div>
+
+                <div className="h-64 mb-4 min-w-0">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <RechartsPieChart>
+                      <Pie
+                        data={results.cardBreakdownData}
+                        cx="50%"
+                        cy="50%"
+                        outerRadius={80}
+                        fill="#8884d8"
+                        dataKey="value"
+                        label={({percentage}) => `${percentage}%`}
+                        labelLine={false}
+                      >
+                        {results.cardBreakdownData.map((entry, index) => (
+                          <Cell key={`card-cell-${index}`} fill={themedColor(entry.color)} />
+                        ))}
+                      </Pie>
+                      <Tooltip contentStyle={tooltipStyle} itemStyle={tooltipItemStyle} labelStyle={{ color: tooltipStyle.color }} formatter={(value) => [`${value.toFixed(2)}`, 'Amount']} />
+                    </RechartsPieChart>
+                  </ResponsiveContainer>
+                </div>
+
+                <div className="space-y-2">
+                  {results.cardBreakdownData.map((item, index) => (
+                    <div key={index} className="flex items-center justify-between text-sm">
+                      <div className="flex items-center">
+                        <div
+                          className="w-3 h-3 rounded mr-2 flex-shrink-0"
+                          style={{ backgroundColor: themedColor(item.color) }}
+                        ></div>
+                        <span className={item.name === 'Interest' ? 'font-bold text-red-600' : 'font-medium'}>
+                          {item.name}
+                        </span>
+                      </div>
+                      <div className="text-right">
+                        <div className="font-medium">${item.value.toFixed(2)}</div>
+                        <div className="text-xs text-slate-500">{item.percentage}%</div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="mt-4 p-3 bg-yellow-50 rounded-xl border border-yellow-200">
+                  <p className="text-xs text-yellow-800">
+                    <strong>Total Cost:</strong> ${results.creditCard.totalPaid.toFixed(2)}
+                  </p>
+                </div>
+
+                {results.creditCard.interest > 0.005 && (
+                  <div className="mt-3 p-3 bg-red-50 rounded-xl border border-red-200 text-center">
+                    <p className="text-sm font-medium text-red-800">
+                      What could you do with an extra <span className="font-bold">${results.creditCard.interest.toFixed(2)}</span> if you had paid cash for your purchases?
                     </p>
                   </div>
                 )}
@@ -1631,6 +2020,11 @@ export default function WageCalculator() {
                       <div>Current Retirement Balance: ${(parseFloat(currentRetirementSavings) || 0).toLocaleString('en-US')}</div>
                       <div>Monthly Surplus Available: ${results.retirementProjections[0].monthlySurplus.toFixed(2)}</div>
                       <div>Annual Savings Potential: ${(results.retirementProjections[0].monthlySurplus * 12).toLocaleString('en-US')}</div>
+                      {results.retirementEvents && results.retirementEvents.map((ev) => (
+                        <div key={ev.key} className="pt-1">
+                          After your {ev.label} is paid off ({formatDuration(ev.month)}): <span className="font-bold">${ev.surplusAfter.toFixed(2)}</span> per month available
+                        </div>
+                      ))}
                     </div>
                   </div>
 
@@ -1648,7 +2042,7 @@ export default function WageCalculator() {
                     <ul className="text-sm text-green-700 space-y-1">
                       <li>• 7% annual return (historical stock market average)</li>
                       <li>• Monthly surplus invested consistently</li>
-                      <li>• No additional income or expense changes</li>
+                      <li>• Income and expenses stay the same, except credit card and new purchase payments end once they are paid off</li>
                       <li>• Compound growth on both existing and new contributions</li>
                     </ul>
                   </div>
