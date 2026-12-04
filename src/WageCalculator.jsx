@@ -145,12 +145,20 @@ const projectRetirement = ({ currentBalance, netMonthlyIncome, baseExpenses, car
     events.push({ key: 'card', label: 'Credit Card', month: cardPayoffMonth, surplusAfter: surplusAt(cardPayoffMonth + 1) });
   }
   if (purchasePayment > 0 && purchaseMonths > 0 && purchaseMonths < maxYears * 12) {
-    events.push({ key: 'purchase', label: 'New Purchase', month: purchaseMonths, surplusAfter: surplusAt(purchaseMonths + 1) });
+    events.push({ key: 'purchase', label: 'New Major Purchase', month: purchaseMonths, surplusAfter: surplusAt(purchaseMonths + 1) });
   }
   events.sort((a, b) => a.month - b.month);
   return { projections, events };
 };
 // ===== CREDIT CARD + RETIREMENT MATH (pure functions) END =====
+const INCOME_DEFAULTS = {
+  wagePeriod: 'hourly',
+  hoursPerDay: '8',
+  daysPerWeek: '5',
+  taxRate: '15',
+  durationUnit: 'months',
+  additionalPrincipalFreq: 'monthly'
+};
 const STORAGE_KEY = 'wageCalc:v1';
 const PROFILES_KEY = 'wageCalc:profiles';
 const EMPTY_EXPENSES = {
@@ -169,17 +177,17 @@ const loadStored = (key, fallback) => {
 export default function WageCalculator() {
   const saved = loadStored(STORAGE_KEY, {});
   const [wage, setWage] = useState(saved.wage ?? '');
-  const [wagePeriod, setWagePeriod] = useState(saved.wagePeriod ?? 'hourly');
-  const [hoursPerDay, setHoursPerDay] = useState(saved.hoursPerDay ?? '8');
-  const [daysPerWeek, setDaysPerWeek] = useState(saved.daysPerWeek ?? '5');
-  const [taxRate, setTaxRate] = useState(saved.taxRate ?? '15');
+  const [wagePeriod, setWagePeriod] = useState(saved.wagePeriod ?? INCOME_DEFAULTS.wagePeriod);
+  const [hoursPerDay, setHoursPerDay] = useState(saved.hoursPerDay ?? INCOME_DEFAULTS.hoursPerDay);
+  const [daysPerWeek, setDaysPerWeek] = useState(saved.daysPerWeek ?? INCOME_DEFAULTS.daysPerWeek);
+  const [taxRate, setTaxRate] = useState(saved.taxRate ?? INCOME_DEFAULTS.taxRate);
   const [itemCost, setItemCost] = useState('');
   const [hasLoan, setHasLoan] = useState(false);
   const [interestRate, setInterestRate] = useState('');
   const [loanDuration, setLoanDuration] = useState('');
-  const [durationUnit, setDurationUnit] = useState('months');
+  const [durationUnit, setDurationUnit] = useState(INCOME_DEFAULTS.durationUnit);
   const [additionalPrincipal, setAdditionalPrincipal] = useState('');
-  const [additionalPrincipalFreq, setAdditionalPrincipalFreq] = useState('monthly');
+  const [additionalPrincipalFreq, setAdditionalPrincipalFreq] = useState(INCOME_DEFAULTS.additionalPrincipalFreq);
   const [currentRetirementSavings, setCurrentRetirementSavings] = useState(saved.currentRetirementSavings ?? '');
 
   // Credit card calculator inputs (cardMethod is 'payment', 'timeframe' or null)
@@ -409,23 +417,63 @@ export default function WageCalculator() {
     }));
   };
 
+  // A profile is a full snapshot: expenses, income, purchase, credit card and savings
   const saveExpenseProfile = () => {
-    if (!profileName.trim()) {
+    const name = profileName.trim();
+    if (!name) {
       showToast('Enter a profile name first');
       return;
     }
+    const alreadyExists = Object.prototype.hasOwnProperty.call(savedExpenses, name);
     setSavedExpenses(prev => ({
       ...prev,
-      [profileName.trim()]: { ...monthlyExpenses }
+      [name]: {
+        expenses: { ...monthlyExpenses },
+        income: { wage, wagePeriod, hoursPerDay, daysPerWeek, taxRate },
+        purchase: { itemCost, hasLoan, interestRate, loanDuration, durationUnit, additionalPrincipal, additionalPrincipalFreq },
+        creditCard: { cardBalance, cardRate, cardMethod, cardPayment, cardYears, cardMonths },
+        savings: { currentRetirementSavings }
+      }
     }));
     setProfileName('');
-    showToast(`Saved "${profileName.trim()}"`);
+    showToast(alreadyExists ? `Updated "${name}"` : `Saved "${name}"`);
   };
 
   const loadExpenseProfile = (name) => {
-    if (savedExpenses[name]) {
-      setMonthlyExpenses({ ...EMPTY_EXPENSES, ...savedExpenses[name] });
+    const profile = savedExpenses[name];
+    if (!profile) return;
+    if (!profile.expenses) {
+      showToast('This profile is from an older version. Please save it again.');
+      return;
     }
+    setMonthlyExpenses({ ...EMPTY_EXPENSES, ...profile.expenses });
+
+    const income = profile.income || {};
+    setWage(income.wage ?? '');
+    setWagePeriod(income.wagePeriod ?? INCOME_DEFAULTS.wagePeriod);
+    setHoursPerDay(income.hoursPerDay ?? INCOME_DEFAULTS.hoursPerDay);
+    setDaysPerWeek(income.daysPerWeek ?? INCOME_DEFAULTS.daysPerWeek);
+    setTaxRate(income.taxRate ?? INCOME_DEFAULTS.taxRate);
+
+    const purchase = profile.purchase || {};
+    setItemCost(purchase.itemCost ?? '');
+    setHasLoan(!!purchase.hasLoan);
+    setInterestRate(purchase.interestRate ?? '');
+    setLoanDuration(purchase.loanDuration ?? '');
+    setDurationUnit(purchase.durationUnit ?? INCOME_DEFAULTS.durationUnit);
+    setAdditionalPrincipal(purchase.additionalPrincipal ?? '');
+    setAdditionalPrincipalFreq(purchase.additionalPrincipalFreq ?? INCOME_DEFAULTS.additionalPrincipalFreq);
+
+    const creditCard = profile.creditCard || {};
+    setCardBalance(creditCard.cardBalance ?? '');
+    setCardRate(creditCard.cardRate ?? '');
+    setCardMethod(creditCard.cardMethod ?? null);
+    setCardPayment(creditCard.cardPayment ?? '');
+    setCardYears(creditCard.cardYears ?? '');
+    setCardMonths(creditCard.cardMonths ?? '');
+
+    setCurrentRetirementSavings((profile.savings || {}).currentRetirementSavings ?? '');
+    showToast(`Loaded "${name}"`);
   };
 
   const deleteExpenseProfile = (name) => {
@@ -438,6 +486,32 @@ export default function WageCalculator() {
 
   const clearAllExpenses = () => {
     setMonthlyExpenses({ ...EMPTY_EXPENSES });
+  };
+
+  // Clear All for "Income & Purchase Details": empties the fields and restores dropdowns to their defaults
+  const clearIncomeAndPurchase = () => {
+    setWage('');
+    setWagePeriod(INCOME_DEFAULTS.wagePeriod);
+    setHoursPerDay(INCOME_DEFAULTS.hoursPerDay);
+    setDaysPerWeek(INCOME_DEFAULTS.daysPerWeek);
+    setTaxRate(INCOME_DEFAULTS.taxRate);
+    setItemCost('');
+    setHasLoan(false);
+    setInterestRate('');
+    setLoanDuration('');
+    setDurationUnit(INCOME_DEFAULTS.durationUnit);
+    setAdditionalPrincipal('');
+    setAdditionalPrincipalFreq(INCOME_DEFAULTS.additionalPrincipalFreq);
+  };
+
+  // Clear All for "Credit Card Calculator"
+  const clearCreditCard = () => {
+    setCardBalance('');
+    setCardRate('');
+    setCardMethod(null);
+    setCardPayment('');
+    setCardYears('');
+    setCardMonths('');
   };
 
   const calculate = () => {
@@ -555,7 +629,7 @@ export default function WageCalculator() {
     // Add new purchase (including interest as total cost) - only if there's a purchase
     if (dailyPurchaseCost > 0) {
       pieData.push({
-        name: 'New Purchase (Total)',
+        name: 'New Major Purchase (Total)',
         value: dailyPurchaseCost,
         percentage: parseFloat(((dailyPurchaseCost / grossDailyWage) * 100).toFixed(1)),
         color: '#DC2626'
@@ -665,7 +739,7 @@ export default function WageCalculator() {
       const annualPurchasePayment = monthlyPurchasePayment * 12; // Convert monthly payment to annual
       const hoursWorkedForPurchase = annualPurchasePayment / netHourlyWage;
       timeData.push({
-        name: 'New Purchase (Total)',
+        name: 'New Major Purchase (Total)',
         value: hoursWorkedForPurchase,
         percentage: parseFloat(((hoursWorkedForPurchase / hoursPerYear) * 100).toFixed(1)),
         color: '#DC2626' // Red color for new purchase
@@ -766,7 +840,7 @@ export default function WageCalculator() {
       const annualPurchasePayment = monthlyPurchasePayment * 12;
       const hoursWorkedForPurchase = annualPurchasePayment / netHourlyWage;
       workTimeData.push({
-        name: 'New Purchase (Total)',
+        name: 'New Major Purchase (Total)',
         value: hoursWorkedForPurchase,
         percentage: parseFloat(((hoursWorkedForPurchase / workHoursPerYear) * 100).toFixed(1)),
         color: '#DC2626' // Red color for new purchase
@@ -930,10 +1004,15 @@ export default function WageCalculator() {
           <div className="min-w-0 lg:col-span-2 space-y-6">
             {/* Income & Purchase Card */}
             <div className="bg-white rounded-2xl ring-1 ring-slate-200/70 shadow-sm p-5 sm:p-6">
-              <h2 className="text-lg font-semibold tracking-tight text-slate-900 mb-5 flex items-center">
-                <DollarSign className="w-5 h-5 mr-2 text-green-600" />
-                Income & Purchase Details
-              </h2>
+              <div className="flex items-start justify-between gap-3 mb-5">
+                <h2 className="text-lg font-semibold tracking-tight text-slate-900 flex items-center">
+                  <DollarSign className="w-5 h-5 mr-2 text-green-600" />
+                  Income & Purchase Details
+                </h2>
+                <button type="button" onClick={clearIncomeAndPurchase} className="shrink-0 px-3 py-1.5 text-sm bg-white text-red-700 font-medium border border-red-200 rounded-xl hover:bg-red-50 active:scale-[0.98] transition focus:outline-none focus:ring-4 focus:ring-red-500/20">
+                  Clear All
+                </button>
+              </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
                 <div>
@@ -1010,7 +1089,7 @@ export default function WageCalculator() {
                 </div>
 
                 <div>
-                  <label className="block text-sm font-medium text-slate-600 mb-1.5">New Purchase/Service Cost ($)</label>
+                  <label className="block text-sm font-medium text-slate-600 mb-1.5">New Major Purchase/Service Cost ($)</label>
                   <input
                     type="number"
                     value={itemCost}
@@ -1102,10 +1181,15 @@ export default function WageCalculator() {
 
             {/* Credit Card Calculator Card */}
             <div className="bg-white rounded-2xl ring-1 ring-slate-200/70 shadow-sm p-5 sm:p-6">
-              <h2 className="text-lg font-semibold tracking-tight text-slate-900 mb-5 flex items-center">
-                <CreditCard className="w-5 h-5 mr-2 text-purple-600" />
-                Credit Card Calculator
-              </h2>
+              <div className="flex items-start justify-between gap-3 mb-5">
+                <h2 className="text-lg font-semibold tracking-tight text-slate-900 flex items-center">
+                  <CreditCard className="w-5 h-5 mr-2 text-purple-600" />
+                  Credit Card Calculator
+                </h2>
+                <button type="button" onClick={clearCreditCard} className="shrink-0 px-3 py-1.5 text-sm bg-white text-red-700 font-medium border border-red-200 rounded-xl hover:bg-red-50 active:scale-[0.98] transition focus:outline-none focus:ring-4 focus:ring-red-500/20">
+                  Clear All
+                </button>
+              </div>
 
               <div className="grid grid-cols-1 gap-4">
                 <div>
@@ -1255,6 +1339,9 @@ export default function WageCalculator() {
 
               {/* Save/Load Controls */}
               <div className="mb-6 p-4 bg-slate-50 rounded-xl">
+                <p className="text-xs text-slate-500 mb-3">
+                  Profiles save everything on this page: income, purchase, credit card, savings and expenses.
+                </p>
                 <div className="flex flex-wrap gap-3 items-center mb-3">
                   <input
                     type="text"
@@ -1279,7 +1366,7 @@ export default function WageCalculator() {
 
                 {Object.keys(savedExpenses).length > 0 && (
                   <div>
-                    <p className="text-sm text-slate-600 mb-2">Saved Profiles:</p>
+                    <p className="text-sm text-slate-600 mb-2">Saved Profiles (tap a name to load):</p>
                     <div className="flex flex-wrap gap-2">
                       {Object.keys(savedExpenses).map(name => (
                         <div key={name} className="flex items-center bg-white border rounded-xl">
@@ -1536,7 +1623,7 @@ export default function WageCalculator() {
 
                   <div className="bg-gradient-to-r from-teal-500 to-purple-600 text-white p-4 rounded-xl text-center">
                     <Clock className="w-8 h-8 mx-auto mb-2" />
-                    <p className="text-xs opacity-90">Work Time Needed for New Purchase</p>
+                    <p className="text-xs opacity-90">Work Time Needed for New Major Purchase</p>
                     <p className="text-3xl font-bold">{results.hoursToWork} hours</p>
                     <p className="text-base opacity-90">{results.daysToWork} days • {results.weeksToWork} weeks</p>
                   </div>
@@ -1628,7 +1715,7 @@ export default function WageCalculator() {
                         ></div>
                         <span className={
                           item.name === 'Taxes' ? 'font-bold' : 
-                          item.name.includes('New Purchase') ? 'font-bold text-red-600' : 
+                          item.name.includes('New Major Purchase') ? 'font-bold text-red-600' : 
                           item.name === 'Shortfall (Deficit)' ? 'font-bold text-red-600' : ''
                         }>
                           {item.name}
@@ -1864,7 +1951,7 @@ export default function WageCalculator() {
                           item.name === 'Sleep' ? 'font-medium text-slate-700' :
                           item.name === 'Free Time' ? 'font-bold text-green-700' :
                           item.name === 'Taxes' ? 'font-bold text-black' : 
-                          item.name.includes('New Purchase') ? 'font-bold text-red-600' : 'font-medium'
+                          item.name.includes('New Major Purchase') ? 'font-bold text-red-600' : 'font-medium'
                         }>
                           {item.name}
                         </span>
@@ -1937,7 +2024,7 @@ export default function WageCalculator() {
                         ></div>
                         <span className={
                           item.name === 'Taxes' ? 'font-bold text-black' : 
-                          item.name.includes('New Purchase') ? 'font-bold text-red-600' :
+                          item.name.includes('New Major Purchase') ? 'font-bold text-red-600' :
                           item.name === 'Work (Unallocated)' ? 'font-medium text-yellow-700' : 'font-medium'
                         }>
                           {item.name}
@@ -2042,7 +2129,7 @@ export default function WageCalculator() {
                     <ul className="text-sm text-green-700 space-y-1">
                       <li>• 7% annual return (historical stock market average)</li>
                       <li>• Monthly surplus invested consistently</li>
-                      <li>• Income and expenses stay the same, except credit card and new purchase payments end once they are paid off</li>
+                      <li>• Income and expenses stay the same, except credit card and new major purchase payments end once they are paid off</li>
                       <li>• Compound growth on both existing and new contributions</li>
                     </ul>
                   </div>
